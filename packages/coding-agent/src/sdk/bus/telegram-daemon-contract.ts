@@ -40,3 +40,9 @@ export const NOTIFICATION_PROTOCOL_VERSION = 3;
  * cooldown and lazy Telegram topic lifecycle safeguards (#2956, #2960, #2984).
  */
 export const DAEMON_GENERATION = 26;
+
+/**
+ * Compatibility epoch for serving daemon lifecycle requests. Epoch 1 covers
+ * all builds published before this field existed.
+ */
+export const SERVING_EPOCH = 2;
