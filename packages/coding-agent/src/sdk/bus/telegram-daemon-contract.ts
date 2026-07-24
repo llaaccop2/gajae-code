@@ -35,8 +35,10 @@ export const NOTIFICATION_PROTOCOL_VERSION = 3;
  * Generation 25 adds startup dead-root prune + leak-artifact self-heal
  * on TelegramNotificationDaemon.run (#2958). Generation 26 adds bounded reload
  * cooldown and lazy Telegram topic lifecycle safeguards (#2956, #2960, #2984).
+ * Generation 27 adds serving-epoch serve-across-generations, sidecar heartbeat,
+ * root GC, and 429 cooldown structural fixes (#2956, #2960).
  */
-export const DAEMON_GENERATION = 26;
+export const DAEMON_GENERATION = 27;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 1 covers
