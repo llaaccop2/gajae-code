@@ -34,17 +34,18 @@ import {
 	endpointAuthorityDigest,
 	ensureTelegramDaemonRunning,
 	ensureTelegramDaemonRunningDetailed,
+	hasSafeDaemonStateShape,
 	isCurrentCompatibleOwner,
 	isFreshLiveOwner,
-	hasSafeDaemonStateShape,
 	readAttestedLegacyDaemonOwner,
 	readDaemonState,
+	readOwnerFreshnessSnapshot,
 	registerNotificationRoot,
 	releaseDaemonOwnership,
 	renewDaemonHeartbeat,
-	readOwnerFreshnessSnapshot,
 	renewOwnerHeartbeatSidecar,
 	retireProvisionalDaemonOwnership,
+	SERVING_EPOCH,
 	spawnTelegramDaemonOwner,
 	TelegramBotTransport,
 	type TelegramDaemonFs,
@@ -55,7 +56,6 @@ import {
 	TOOL_ACTIVITY_CAPABILITY,
 	unregisterNotificationRoot,
 	waitForTelegramDaemonReady,
-	SERVING_EPOCH,
 } from "../src/sdk/bus/telegram-daemon";
 import { ownerPidFromOwnerId, runDaemonInternal, runDaemonSmoke } from "../src/sdk/bus/telegram-daemon-cli";
 import { NOTIFICATION_PROTOCOL_VERSION } from "../src/sdk/bus/telegram-daemon-contract";
@@ -75,7 +75,6 @@ interface AttachmentTestAccess {
 function attachmentAccess(daemon: TelegramNotificationDaemon): AttachmentTestAccess {
 	return daemon as unknown as AttachmentTestAccess;
 }
-
 
 test("steady ownership heartbeat advances only the owner-tagged sidecar", async () => {
 	const agentDir = tempAgentDir();
@@ -124,16 +123,21 @@ test("stale-tag sidecars are inert and a stale writer cannot overwrite a success
 		pid: process.pid,
 		randomId: () => "old",
 	});
-	fs.writeFileSync(paths.heartbeat, JSON.stringify({
-		pid: process.pid,
-		incarnation: process.platform === "darwin" ? undefined : "stale",
-		ownerId: "other",
-		acquisitionId: "other",
-		heartbeatAt: Date.now() + 60_000,
-	}));
+	fs.writeFileSync(
+		paths.heartbeat,
+		JSON.stringify({
+			pid: process.pid,
+			incarnation: process.platform === "darwin" ? undefined : "stale",
+			ownerId: "other",
+			acquisitionId: "other",
+			heartbeatAt: Date.now() + 60_000,
+		}),
+	);
 	const snapshot = await readOwnerFreshnessSnapshot({ settings: s });
 	expect(snapshot.effectiveHeartbeatAt).toBe((await readDaemonState(s))?.heartbeatAt);
-	expect(await renewOwnerHeartbeatSidecar({ settings: s, ownerId: "other", acquisitionId: "other", pid: process.pid })).toBe(false);
+	expect(
+		await renewOwnerHeartbeatSidecar({ settings: s, ownerId: "other", acquisitionId: "other", pid: process.pid }),
+	).toBe(false);
 });
 
 test("a stale rename landing after a steal stays inert and the successor self-heals", async () => {
@@ -206,7 +210,13 @@ test("a stale rename landing after a steal stays inert and the successor self-he
 	// B's own next renewal restores a matching fresh sidecar.
 	now = 30;
 	expect(
-		await renewOwnerHeartbeatSidecar({ settings: s, ownerId: "b", acquisitionId: "b", pid: process.pid, now: () => now }),
+		await renewOwnerHeartbeatSidecar({
+			settings: s,
+			ownerId: "b",
+			acquisitionId: "b",
+			pid: process.pid,
+			now: () => now,
+		}),
 	).toBe(true);
 	expect((await readOwnerFreshnessSnapshot({ settings: s })).effectiveHeartbeatAt).toBe(30);
 });
@@ -215,7 +225,13 @@ test("modern owners without a matching lock are never fresh or current", async (
 	const agentDir = tempAgentDir();
 	const s = setPrivateAgentDir(settings(agentDir), agentDir);
 	const paths = daemonPaths(agentDir);
-	await acquireDaemonOwnership({ settings: s, tokenFingerprint: "fp", chatId: "42", pid: process.pid, randomId: () => "owner" });
+	await acquireDaemonOwnership({
+		settings: s,
+		tokenFingerprint: "fp",
+		chatId: "42",
+		pid: process.pid,
+		randomId: () => "owner",
+	});
 	const state = await readDaemonState(s);
 	fs.unlinkSync(paths.lock);
 	const missingLock = await readOwnerFreshnessSnapshot({ settings: s });
@@ -230,7 +246,16 @@ test("modern owners without a matching lock are never fresh or current", async (
 			effectiveHeartbeatAt: missingLock.effectiveHeartbeatAt,
 		}),
 	).toBe(false);
-	fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, incarnation: state?.incarnation, ownerId: "other", acquisitionId: "other", startedAt: 1 }));
+	fs.writeFileSync(
+		paths.lock,
+		JSON.stringify({
+			pid: process.pid,
+			incarnation: state?.incarnation,
+			ownerId: "other",
+			acquisitionId: "other",
+			startedAt: 1,
+		}),
+	);
 	const mismatchedLock = await readOwnerFreshnessSnapshot({ settings: s });
 	expect(mismatchedLock.effectiveHeartbeatAt).toBeUndefined();
 });
@@ -239,18 +264,38 @@ test("sidecar fence skips publication after the ownership lock changes", async (
 	const agentDir = tempAgentDir();
 	const s = setPrivateAgentDir(settings(agentDir), agentDir);
 	const paths = daemonPaths(agentDir);
-	await acquireDaemonOwnership({ settings: s, tokenFingerprint: "fp", chatId: "42", pid: process.pid, randomId: () => "owner" });
+	await acquireDaemonOwnership({
+		settings: s,
+		tokenFingerprint: "fp",
+		chatId: "42",
+		pid: process.pid,
+		randomId: () => "owner",
+	});
 	const originalReadFile = fs.promises.readFile.bind(fs.promises);
 	let lockReads = 0;
 	const fencedFs: TelegramDaemonFs = {
 		...(fs.promises as unknown as TelegramDaemonFs),
 		readFile: async (file, encoding) => {
 			if (file === paths.lock && ++lockReads === 2)
-				return JSON.stringify({ pid: process.pid, incarnation: "changed", ownerId: "next", acquisitionId: "next", startedAt: 1 });
+				return JSON.stringify({
+					pid: process.pid,
+					incarnation: "changed",
+					ownerId: "next",
+					acquisitionId: "next",
+					startedAt: 1,
+				});
 			return await originalReadFile(file, encoding);
 		},
 	};
-	expect(await renewOwnerHeartbeatSidecar({ settings: s, ownerId: "owner", acquisitionId: "owner", pid: process.pid, fs: fencedFs })).toBe(false);
+	expect(
+		await renewOwnerHeartbeatSidecar({
+			settings: s,
+			ownerId: "owner",
+			acquisitionId: "owner",
+			pid: process.pid,
+			fs: fencedFs,
+		}),
+	).toBe(false);
 	expect(fs.existsSync(paths.heartbeat)).toBe(false);
 });
 test("post-TTL owner with a fresh sidecar stays accepted while a stalled sidecar goes stale", async () => {
@@ -265,10 +310,22 @@ test("post-TTL owner with a fresh sidecar stays accepted while a stalled sidecar
 		randomId: () => "owner",
 		now: () => now,
 	});
-	await renewDaemonHeartbeat({ settings: s, ownerId: "owner", acquisitionId: "owner", pid: process.pid, now: () => now });
+	await renewDaemonHeartbeat({
+		settings: s,
+		ownerId: "owner",
+		acquisitionId: "owner",
+		pid: process.pid,
+		now: () => now,
+	});
 	// Advance far past the TTL: the frozen state.heartbeatAt alone is stale.
 	now += 3 * 20_000;
-	await renewOwnerHeartbeatSidecar({ settings: s, ownerId: "owner", acquisitionId: "owner", pid: process.pid, now: () => now });
+	await renewOwnerHeartbeatSidecar({
+		settings: s,
+		ownerId: "owner",
+		acquisitionId: "owner",
+		pid: process.pid,
+		now: () => now,
+	});
 	const state = await readDaemonState(s);
 	const snapshot = await readOwnerFreshnessSnapshot({ settings: s });
 	expect(now - (state?.heartbeatAt ?? 0)).toBeGreaterThan(20_000);
@@ -285,9 +342,7 @@ test("post-TTL owner with a fresh sidecar stays accepted while a stalled sidecar
 	).toBe(true);
 	// Without the sidecar-derived freshness the same owner is stale — the
 	// snapshot is load-bearing for post-TTL acceptance.
-	expect(
-		isFreshLiveOwner({ state, now, tokenFingerprint: "fp", chatId: "42", pidAlive: () => true }),
-	).toBe(false);
+	expect(isFreshLiveOwner({ state, now, tokenFingerprint: "fp", chatId: "42", pidAlive: () => true })).toBe(false);
 });
 
 test("steady sidecar renewal creates no transition markers and calls no exactUnlink", async () => {
@@ -303,11 +358,20 @@ test("steady sidecar renewal creates no transition markers and calls no exactUnl
 		randomId: () => "owner",
 		now: () => now,
 	});
-	await renewDaemonHeartbeat({ settings: s, ownerId: "owner", acquisitionId: "owner", pid: process.pid, now: () => now });
+	await renewDaemonHeartbeat({
+		settings: s,
+		ownerId: "owner",
+		acquisitionId: "owner",
+		pid: process.pid,
+		now: () => now,
+	});
 	const leakArtifacts = () =>
 		fs
 			.readdirSync(paths.dir)
-			.filter(name => name.startsWith(".gjc-delete-daemon-transition-") || name.startsWith(".gjc-exact-unlink-placeholder-"));
+			.filter(
+				name =>
+					name.startsWith(".gjc-delete-daemon-transition-") || name.startsWith(".gjc-exact-unlink-placeholder-"),
+			);
 	const before = leakArtifacts();
 	let exactUnlinks = 0;
 	let stealTouches = 0;
@@ -343,7 +407,7 @@ test("corrupt or directory sidecar degrades to state-floor freshness and never t
 	const agentDir = tempAgentDir();
 	const s = setPrivateAgentDir(settings(agentDir), agentDir);
 	const paths = daemonPaths(agentDir);
-	let now = 1;
+	const now = 1;
 	await acquireDaemonOwnership({
 		settings: s,
 		tokenFingerprint: "fp",
@@ -352,7 +416,13 @@ test("corrupt or directory sidecar degrades to state-floor freshness and never t
 		randomId: () => "owner",
 		now: () => now,
 	});
-	await renewDaemonHeartbeat({ settings: s, ownerId: "owner", acquisitionId: "owner", pid: process.pid, now: () => now });
+	await renewDaemonHeartbeat({
+		settings: s,
+		ownerId: "owner",
+		acquisitionId: "owner",
+		pid: process.pid,
+		now: () => now,
+	});
 	const floor = (await readDaemonState(s))?.heartbeatAt;
 	for (const corrupt of ["{truncated", "", "[1,2]", "null", '{"heartbeatAt":NaN}']) {
 		fs.rmSync(paths.heartbeat, { force: true, recursive: true });
@@ -624,7 +694,11 @@ class SinglePollerBotApi extends FakeBotApi {
 	events: Array<{ type: "start" | "conflict" | "end"; owner: string }> = [];
 	#release: (() => void) | undefined;
 
-	override async call(method: string, body: unknown, options?: { noRetry?: boolean; signal?: AbortSignal }): Promise<unknown> {
+	override async call(
+		method: string,
+		body: unknown,
+		options?: { noRetry?: boolean; signal?: AbortSignal },
+	): Promise<unknown> {
 		if (method !== "getUpdates") return await super.call(method, body, options);
 		const owner = (body as { owner: string }).owner;
 		this.calls.push({ method, body, options });
@@ -2248,7 +2322,10 @@ describe("telegram daemon", () => {
 				servingEpoch: SERVING_EPOCH,
 			}),
 		);
-		fs.writeFileSync(paths.lock, JSON.stringify({ pid: 999, incarnation: "linux:100", ownerId: "old", acquisitionId: "old", startedAt: 100 }));
+		fs.writeFileSync(
+			paths.lock,
+			JSON.stringify({ pid: 999, incarnation: "linux:100", ownerId: "old", acquisitionId: "old", startedAt: 100 }),
+		);
 		const result = await acquireDaemonOwnership({
 			settings: s,
 			tokenFingerprint: "fp",
@@ -2561,28 +2638,32 @@ describe("telegram daemon", () => {
 		// and lazy topic lifecycle safeguards introduced in generation 26.
 		expect(DAEMON_GENERATION).toBe(27);
 	});
-	test.each(["1", 0, -1, 1.5, 2 ** 53, Number.NaN])(
-		"servingEpoch %p is malformed and has no lifecycle authority",
-		async servingEpoch => {
-			const agentDir = tempAgentDir();
-			const s = setPrivateAgentDir(settings(agentDir), agentDir);
-			// Intentionally malformed runtime JSON: cross the type boundary explicitly.
-			const state = { ...liveOwnerState(), servingEpoch } as unknown as Partial<DaemonState> &
-				ReturnType<typeof liveOwnerState>;
-			writeLiveOwner(agentDir, state);
-			expect(hasSafeDaemonStateShape(state)).toBe(false);
-			await expect(
-				acquireDaemonOwnership({
-					settings: s,
-					tokenFingerprint: state.tokenFingerprint,
-					chatId: state.chatId,
-					now: () => 101,
-					pidAlive: pid => pid === state.pid,
-					pidIncarnation: () => state.incarnation,
-				}),
-			).resolves.toEqual({ acquired: false, attached: false, blocked: true });
-		},
-	);
+	test.each([
+		"1",
+		0,
+		-1,
+		1.5,
+		2 ** 53,
+		Number.NaN,
+	])("servingEpoch %p is malformed and has no lifecycle authority", async servingEpoch => {
+		const agentDir = tempAgentDir();
+		const s = setPrivateAgentDir(settings(agentDir), agentDir);
+		// Intentionally malformed runtime JSON: cross the type boundary explicitly.
+		const state = { ...liveOwnerState(), servingEpoch } as unknown as Partial<DaemonState> &
+			ReturnType<typeof liveOwnerState>;
+		writeLiveOwner(agentDir, state);
+		expect(hasSafeDaemonStateShape(state)).toBe(false);
+		await expect(
+			acquireDaemonOwnership({
+				settings: s,
+				tokenFingerprint: state.tokenFingerprint,
+				chatId: state.chatId,
+				now: () => 101,
+				pidAlive: pid => pid === state.pid,
+				pidIncarnation: () => state.incarnation,
+			}),
+		).resolves.toEqual({ acquired: false, attached: false, blocked: true });
+	});
 	test("servingEpoch future owner is safe but attaches without signals or artifact changes", async () => {
 		const agentDir = tempAgentDir();
 		const s = setPrivateAgentDir(settings(agentDir), agentDir);
@@ -3500,7 +3581,11 @@ describe("telegram daemon", () => {
 		]);
 		expect(bot.conflicts).toEqual([]);
 		const after = JSON.parse(fs.readFileSync(daemonPaths(agentDir).state, "utf8"));
-		expect(after).toMatchObject({ generation: DAEMON_GENERATION, servingEpoch: SERVING_EPOCH, ownershipPhase: "ready" });
+		expect(after).toMatchObject({
+			generation: DAEMON_GENERATION,
+			servingEpoch: SERVING_EPOCH,
+			ownershipPhase: "ready",
+		});
 		await bot.stop("successor");
 	});
 	test("D6b: SIGKILL fences the poller before the successor becomes ready", async () => {
@@ -3600,7 +3685,16 @@ describe("telegram daemon", () => {
 			// the reload-required predecessor and before its first cooldown poll.
 			if (nowCalls === 4) {
 				fs.writeFileSync(paths.state, JSON.stringify(provisionalSuccessor));
-				fs.writeFileSync(paths.lock, JSON.stringify({ pid: provisionalSuccessor.pid, incarnation: provisionalSuccessor.incarnation, ownerId: provisionalSuccessor.ownerId, acquisitionId: provisionalSuccessor.acquisitionId, startedAt: provisionalSuccessor.startedAt }));
+				fs.writeFileSync(
+					paths.lock,
+					JSON.stringify({
+						pid: provisionalSuccessor.pid,
+						incarnation: provisionalSuccessor.incarnation,
+						ownerId: provisionalSuccessor.ownerId,
+						acquisitionId: provisionalSuccessor.acquisitionId,
+						startedAt: provisionalSuccessor.startedAt,
+					}),
+				);
 			}
 			return now;
 		};
@@ -3616,9 +3710,20 @@ describe("telegram daemon", () => {
 				waitStepMs: 1,
 				sleep: async ms => {
 					sleeps.push(ms);
-					expect(JSON.parse(fs.readFileSync(paths.state, "utf8"))).toMatchObject({ ownershipPhase: "provisional" });
+					expect(JSON.parse(fs.readFileSync(paths.state, "utf8"))).toMatchObject({
+						ownershipPhase: "provisional",
+					});
 					fs.writeFileSync(paths.state, JSON.stringify({ ...provisionalSuccessor, ownershipPhase: "ready" }));
-					fs.writeFileSync(paths.lock, JSON.stringify({ pid: provisionalSuccessor.pid, incarnation: provisionalSuccessor.incarnation, ownerId: provisionalSuccessor.ownerId, acquisitionId: provisionalSuccessor.acquisitionId, startedAt: provisionalSuccessor.startedAt }));
+					fs.writeFileSync(
+						paths.lock,
+						JSON.stringify({
+							pid: provisionalSuccessor.pid,
+							incarnation: provisionalSuccessor.incarnation,
+							ownerId: provisionalSuccessor.ownerId,
+							acquisitionId: provisionalSuccessor.acquisitionId,
+							startedAt: provisionalSuccessor.startedAt,
+						}),
+					);
 				},
 				spawn: () => {
 					throw new Error("ready successor should attach during cooldown");
@@ -7981,7 +8086,9 @@ describe("telegram daemon", () => {
 			await Bun.sleep(5);
 		}
 		expect((await readDaemonState(s))?.heartbeatAt).toBe(0);
-		expect(JSON.parse(await fs.promises.readFile(daemonPaths(agentDir).heartbeat, "utf8"))).toMatchObject({ heartbeatAt: now });
+		expect(JSON.parse(await fs.promises.readFile(daemonPaths(agentDir).heartbeat, "utf8"))).toMatchObject({
+			heartbeatAt: now,
+		});
 
 		daemon.requestStop();
 		releasePoll();
@@ -9699,8 +9806,6 @@ test("topic creation transport failures fail closed without flat delivery", asyn
 	).rejects.toThrow("connection reset");
 	expect(bot.calls.filter(call => call.method === "sendMessage")).toHaveLength(0);
 });
-
-
 
 test("malformed topic creation success is attempted once per endpoint and fails closed", async () => {
 	const agentDir = tempAgentDir();
@@ -17356,7 +17461,11 @@ test("Telegram Bot API 429 cooldown starts when a delayed response is received",
 });
 
 test("Telegram Bot API 429 cooldown clamps malformed retry_after values and does not hot-loop", async () => {
-	for (const [retryAfter, expectedMs] of [["x", 30_000], [-5, 1_000], [1e9, 3_600_000]] as const) {
+	for (const [retryAfter, expectedMs] of [
+		["x", 30_000],
+		[-5, 1_000],
+		[1e9, 3_600_000],
+	] as const) {
 		const agentDir = tempAgentDir();
 		let now = 0;
 		const calls: string[] = [];
