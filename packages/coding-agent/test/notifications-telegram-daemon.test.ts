@@ -9700,6 +9700,56 @@ test("topic creation transport failures fail closed without flat delivery", asyn
 	expect(bot.calls.filter(call => call.method === "sendMessage")).toHaveLength(0);
 });
 
+
+
+test("malformed topic creation success is attempted once per endpoint and fails closed", async () => {
+	const agentDir = tempAgentDir();
+	const bot = new FakeBotApi();
+	bot.call = async (method, body) => {
+		bot.calls.push({ method, body });
+		if (method === "getChat") return { ok: true, result: { type: "private" } };
+		if (method === "createForumTopic") return { ok: true, result: {} };
+		return { ok: true, result: true };
+	};
+	const daemon = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "owner",
+		botToken: "tok",
+		chatId: "42",
+		botApi: bot,
+	});
+	const session = {
+		sessionId: "S",
+		endpointDigest: "endpoint-1",
+		token: "tok",
+		ws: { readyState: 1, send() {} },
+		pending: new Map(),
+	};
+
+	for (let attempt = 0; attempt < 2; attempt++) {
+		await expect(
+			daemon.handleSessionMessage(session as never, {
+				type: "identity_header",
+				sessionId: "S",
+				repo: "r",
+				branch: "b",
+			}),
+		).rejects.toThrow("invalid message_thread_id");
+	}
+	expect(bot.calls.filter(call => call.method === "createForumTopic")).toHaveLength(1);
+	expect(bot.calls.filter(call => call.method === "sendMessage")).toHaveLength(0);
+
+	await expect(
+		daemon.handleSessionMessage({ ...session, endpointDigest: "endpoint-2" } as never, {
+			type: "identity_header",
+			sessionId: "S",
+			repo: "r",
+			branch: "b",
+		}),
+	).rejects.toThrow("invalid message_thread_id");
+	expect(bot.calls.filter(call => call.method === "createForumTopic")).toHaveLength(2);
+});
+
 test("cooldown-suppressed topic creation is a quiet per-attempt refusal", async () => {
 	const agentDir = tempAgentDir();
 	const bot = new FakeBotApi();
